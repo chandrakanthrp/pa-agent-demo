@@ -1,0 +1,197 @@
+# Prior-Auth Agent Demo — infrastructure
+#
+# Brings up the Da Vinci reference implementations as EHR + payer, plus the
+# supporting services the Mule apps depend on.
+#
+#   docker compose up -d
+#
+# The DTR RI is NOT here — it wants a browser-served SMART app and is easier
+# to run with `npm start` from the cloned repo. See README §1.
+#
+# Memory: this stack wants ~10 GB on its own. Give Docker 16 GB minimum.
+
+name: pa-agent-demo
+
+services:
+
+  # ---------------------------------------------------------------- identity
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HTTP_PORT: 8180
+    volumes:
+      - ./data/keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "8180:8180"
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/8180 && echo ok >&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # ------------------------------------------------------------- EHR (HAPI)
+  # Provider-side FHIR R4 source. Synthea bundles land here.
+  test-ehr:
+    build:
+      context: https://github.com/HL7-DaVinci/test-ehr.git#master
+    environment:
+      # RI expects Keycloak for the SMART backend-services flow
+      OAUTH_URL: http://keycloak:8180/realms/ClientFhirServer
+      SERVER_ADDRESS: http://test-ehr:8080/test-ehr/r4/
+    ports:
+      - "8080:8080"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/test-ehr/r4/metadata || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 120s
+
+  # ------------------------------------------------- CRD (is PA required?)
+  # Reads rules from CDS-Library. Edit data/rules to change what the payer wants.
+  crd:
+    build:
+      context: https://github.com/HL7-DaVinci/crd.git#master
+    environment:
+      CDS_LIBRARY_PATH: /opt/cds-library
+      FHIR_SERVER_URL: http://test-ehr:8080/test-ehr/r4/
+      OAUTH_URL: http://keycloak:8180/realms/ClientFhirServer
+    volumes:
+      - ./data/rules:/opt/cds-library
+    ports:
+      - "8090:8090"
+    depends_on:
+      test-ehr:
+        condition: service_healthy
+
+  # ------------------------------------------------------- PAS ($submit)
+  # The payer. Accepts Claim/$submit, returns ClaimResponse, supports $inquire.
+  prior-auth:
+    build:
+      context: https://github.com/HL7-DaVinci/prior-auth.git#dev
+    environment:
+      PRIOR_AUTH_BASE_URL: http://localhost:9015/fhir
+      # Emit Rest-Hook notifications to the subscription client below
+      SUBSCRIPTION_ENABLED: "true"
+    ports:
+      - "9015:9015"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9015/fhir/metadata || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 90s
+
+  # ------------------------------------------- PAS subscription callbacks
+  # Handles Rest-Hook + WebSocket notifications from prior-auth.
+  # This is the async leg — the thing that makes the demo honest about
+  # prior auth being a multi-day process rather than a request/response call.
+  prior-auth-client:
+    build:
+      context: https://github.com/HL7-DaVinci/prior-auth-client.git#master
+    environment:
+      PRIOR_AUTH_URL: http://prior-auth:9015/fhir
+      # Forward every notification on to the Mule submission app
+      FORWARD_URL: ${MULE_CALLBACK_URL:-http://host.docker.internal:8083/callback/pas}
+    ports:
+      - "9090:9090"
+    depends_on:
+      prior-auth:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # ------------------------------------------------ durable case state
+  # Stand-in for Object Store v2 when running locally. In CloudHub, drop this
+  # and use OSv2 directly — the Mule config switches on ${state.backend}.
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    ports:
+      - "6379:6379"
+
+  # ------------------------------------------------------- durable queue
+  # Stand-in for Anypoint MQ. Same reasoning as above.
+  activemq:
+    image: apache/activemq-artemis:2.33.0
+    environment:
+      ARTEMIS_USER: ${MQ_USER:-artemis}
+      ARTEMIS_PASSWORD: ${MQ_PASSWORD:-artemis}
+    ports:
+      - "61616:61616"   # core
+      - "8161:8161"     # console
+    volumes:
+      - artemis-data:/var/lib/artemis-instance
+
+  # ------------------------------------------------------- terminology
+  # RxNorm/ICD lookups. Swap for a hosted terminology service in a real build;
+  # this keeps the demo offline-capable.
+  terminology:
+    image: hapiproject/hapi:latest
+    environment:
+      hapi.fhir.fhir_version: R4
+      hapi.fhir.allow_external_references: "true"
+    ports:
+      - "8085:8080"
+    volumes:
+      - terminology-data:/data
+
+  # ------------------------------------------------------ model tracing
+  langfuse:
+    image: langfuse/langfuse:2
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@langfuse-db:5432/postgres
+      NEXTAUTH_SECRET: ${LANGFUSE_SECRET:-changeme-in-env}
+      SALT: ${LANGFUSE_SALT:-changeme-in-env}
+      NEXTAUTH_URL: http://localhost:3100
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "3100:3000"
+    depends_on:
+      - langfuse-db
+
+  langfuse-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - langfuse-data:/var/lib/postgresql/data
+
+  # --------------------------------------------------------- PHI redaction
+  # Egress guardrail. Sits between the tool response and the model.
+  # In production this is the gateway PII policy; locally it's Presidio.
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:latest
+    ports:
+      - "5002:3000"
+
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:latest
+    ports:
+      - "5001:3000"
+
+  # ------------------------------------------------------------ local model
+  # Optional. Keeps synthetic PHI off the wire, which removes an entire
+  # objection category from the room.
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    profiles: ["local-model"]
+
+volumes:
+  redis-data:
+  artemis-data:
+  terminology-data:
+  langfuse-data:
+  ollama-data:

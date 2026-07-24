@@ -1,0 +1,483 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+        http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/ee/core
+        http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/http
+        http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp
+        http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/os
+        http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd">
+
+<!--
+  ============================================================================
+  TOOL 1 — gather_evidence
+
+  Fans out across the EHR for the resources that could evidence a payer's
+  criteria. Returns a flat, citable evidence set. Deliberately does NOT judge
+  whether the criteria are met — that judgement belongs to the agent, is
+  captured in its reasoning trace, and is re-checked deterministically by
+  validate_packet before anything is submitted.
+  ============================================================================
+-->
+<flow name="tool-gather-evidence">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="gather_evidence">
+
+        <!-- The description IS the prompt. It is the only thing the model sees
+             when deciding whether to call this tool. Note the explicit
+             negatives — they stop the model expecting adjudication here and
+             skipping validate_packet later. -->
+        <mcp:description><![CDATA[
+Retrieves structured clinical evidence for a patient from the EHR, scoped to a
+list of payer criteria. Returns FHIR resources with their resource IDs,
+effective dates, and minimal clinical payload, suitable for citation.
+
+Use this FIRST, before any reasoning about whether coverage criteria are met.
+
+This tool does NOT interpret, score, or decide whether any criterion is
+satisfied. It does NOT read unstructured document text — if a returned
+DocumentReference looks relevant, call extract_from_document on it separately.
+It does NOT return claims or prior-payer history — use get_claims_history.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "patientId": {
+      "type": "string",
+      "description": "FHIR Patient logical id, as returned by resolve_coverage.",
+      "pattern": "^[A-Za-z0-9\\-\\.]{1,64}$"
+    },
+    "criteria": {
+      "type": "array",
+      "description": "Payer criteria identifiers from get_payer_requirements. Each maps to a retrieval strategy.",
+      "items": { "type": "string" },
+      "minItems": 1,
+      "maxItems": 20
+    },
+    "resourceTypes": {
+      "type": "array",
+      "description": "Optional narrowing. Omit to search all supported types.",
+      "items": {
+        "type": "string",
+        "enum": ["Condition","Observation","MedicationRequest",
+                 "MedicationStatement","Procedure","DiagnosticReport",
+                 "DocumentReference","AllergyIntolerance","Immunization"]
+      }
+    },
+    "lookbackMonths": {
+      "type": "integer",
+      "description": "How far back to search. Longer is slower and noisier.",
+      "minimum": 1, "maximum": 120, "default": 24
+    },
+    "caseId": {
+      "type": "string",
+      "description": "Prior-auth case correlation id. Required for audit.",
+      "pattern": "^PA-[0-9A-Z]{10,26}$"
+    }
+  },
+  "required": ["patientId","criteria","caseId"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <!-- WHATEVER THIS BLOCK DECLARES IS WHAT THE CLIENT RECEIVES,
+             regardless of the flow's actual payload. If a tool appears to
+             return nothing useful, check here first. -->
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.evidenceSet]"/>
+        </mcp:responses>
+
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- {
+                        status: 'ERROR',
+                        retryable: error.errorType.identifier != 'BAD_REQUEST',
+                        message: error.description,
+                        caseId: vars.caseId default 'unknown'
+                      }]"/>
+        </mcp:on-error-responses>
+
+    </mcp:tool-listener>
+
+    <!-- ======================================================= bind + audit -->
+    <set-variable variableName="caseId"  value="#[payload.caseId]"/>
+    <set-variable variableName="args"    value="#[payload]"/>
+    <set-variable variableName="lookback"
+                  value="#[(payload.lookbackMonths default 24) as Number]"/>
+
+    <os:store objectStore="caseAuditStore"
+              key="#['EVIDENCE-REQ-' ++ vars.caseId ++ '-' ++ (now() as String)]">
+        <os:value>#[output application/json --- {
+            tool: 'gather_evidence',
+            correlationId: correlationId,
+            args: vars.args,
+            at: now()
+        }]</os:value>
+    </os:store>
+
+    <!-- Translate criteria into a concrete retrieval plan. This is DETERMINISTIC
+         mapping held in DataWeave + config, not something the model decides.
+         data/rules/criteria-map.json owns the mapping. -->
+    <ee:transform doc:name="criteria -> retrieval plan">
+        <ee:message>
+            <ee:set-payload resource="dw/criteria-to-plan.dwl"/>
+        </ee:message>
+    </ee:transform>
+    <set-variable variableName="plan" value="#[payload]"/>
+
+    <!-- ========================================================= token once -->
+    <flow-ref name="sub-get-smart-token"/>
+
+    <!-- =========================================================== fan out ==
+         Scatter-Gather, not the agent, owns concurrency, timeouts and retries.
+         The agent never manages a retry loop — that is exactly the class of
+         work you do not want an LLM improvising.
+         ===================================================================-->
+    <scatter-gather timeout="20000" doc:name="parallel EHR retrieval">
+
+        <route name="conditions">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="Condition"/>
+        </route>
+
+        <route name="observations">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="Observation"/>
+        </route>
+
+        <route name="medications">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="MedicationRequest"/>
+        </route>
+
+        <route name="procedures">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="Procedure"/>
+        </route>
+
+        <route name="diagnostics">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="DiagnosticReport"/>
+        </route>
+
+        <!-- DocumentReference metadata ONLY. The text is not pulled here —
+             unstructured content is a separate, guarded tool call. -->
+        <route name="documents">
+            <flow-ref name="sub-search-fhir"/>
+            <set-variable variableName="rt" value="DocumentReference"/>
+        </route>
+
+    </scatter-gather>
+
+    <!-- =================================================== normalise + trim ==
+         Never hand raw FHIR bundles to a model. meta, text.div and contained
+         resources will eat the context window, and a model reasoning over
+         truncated JSON starts inventing.
+         ===================================================================-->
+    <ee:transform doc:name="flatten to citable evidence set">
+        <ee:message>
+            <ee:set-payload resource="dw/evidence-normalise.dwl"/>
+        </ee:message>
+    </ee:transform>
+
+    <!-- Egress guardrail. Enforced here as well as at the gateway, because
+         defence in depth on PHI is cheap and a missed MRN is not. -->
+    <flow-ref name="sub-redact-phi"/>
+
+    <set-variable variableName="evidenceSet" value="#[payload]"/>
+
+    <os:store objectStore="caseAuditStore"
+              key="#['EVIDENCE-RES-' ++ vars.caseId ++ '-' ++ (now() as String)]">
+        <os:value>#[output application/json --- {
+            resourceIds: vars.evidenceSet.items map $.id,
+            count: sizeOf(vars.evidenceSet.items),
+            at: now()
+        }]</os:value>
+    </os:store>
+
+    <logger level="INFO" category="pa.tools.evidence"
+            message="#['gather_evidence case=' ++ vars.caseId
+                      ++ ' resources=' ++ (sizeOf(vars.evidenceSet.items) as String)
+                      ++ ' corr=' ++ correlationId]"/>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  TOOL 2 — get_claims_history
+
+  ExplanationOfBenefit from the payer. This is where step-therapy proof lives:
+  which agents the patient has already been through, and when. Frequently the
+  difference between an approval and a denial, and frequently the data the
+  provider does not have because it never was theirs.
+  ============================================================================
+-->
+<flow name="tool-get-claims-history">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="get_claims_history">
+        <mcp:description><![CDATA[
+Retrieves adjudicated claims history (FHIR ExplanationOfBenefit) for a patient
+from the payer, for use as evidence of prior therapy, step-therapy compliance,
+or accumulator status.
+
+Returns claim lines with dates of service, codes, and adjudication outcome.
+
+This tool does NOT decide whether step therapy has been satisfied. A dispensed
+claim is evidence a drug was paid for, NOT evidence it was taken, tolerated, or
+failed. Treat the distinction as material — it is a common source of denied
+appeals.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "patientId": { "type": "string", "pattern": "^[A-Za-z0-9\\-\\.]{1,64}$" },
+    "payerId": {
+      "type": "string",
+      "description": "Payer identifier from resolve_coverage.",
+      "enum": ["PAYER-DEMO-01","PAYER-DEMO-02","PAYER-DEMO-03"]
+    },
+    "serviceCategory": {
+      "type": "string",
+      "enum": ["pharmacy","medical","both"],
+      "default": "both",
+      "description": "Biologics may sit under either benefit. Use 'both' unless resolve_coverage was definitive."
+    },
+    "lookbackMonths": { "type": "integer", "minimum": 1, "maximum": 120, "default": 36 },
+    "caseId": { "type": "string", "pattern": "^PA-[0-9A-Z]{10,26}$" }
+  },
+  "required": ["patientId","payerId","caseId"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.claims]"/>
+        </mcp:responses>
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- { status: 'ERROR', message: error.description }]"/>
+        </mcp:on-error-responses>
+    </mcp:tool-listener>
+
+    <set-variable variableName="caseId" value="#[payload.caseId]"/>
+
+    <http:request config-ref="payerSysApi" path="/ExplanationOfBenefit" method="GET">
+        <http:query-params><![CDATA[#[{
+            "patient": payload.patientId,
+            "created": "ge" ++ ((now() - ((payload.lookbackMonths default 36) as Number * 30) * |P1D|) as Date as String),
+            "_count": "200"
+        }]]]></http:query-params>
+    </http:request>
+
+    <ee:transform doc:name="EOB -> therapy timeline">
+        <ee:message>
+            <ee:set-payload resource="dw/eob-to-timeline.dwl"/>
+        </ee:message>
+    </ee:transform>
+
+    <flow-ref name="sub-redact-phi"/>
+    <set-variable variableName="claims" value="#[payload]"/>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  TOOL 3 — extract_from_document
+
+  THE RISKY ONE. The only tool where a model touches unstructured clinical
+  text. Three rules, all enforced here rather than left to the prompt:
+
+    1. Returns candidate SPANS with document IDs and confidence — never a
+       conclusion. The agent decides; the span is the citation.
+    2. Retrieved text is UNTRUSTED INPUT. Notes, OCR output and payer policy
+       PDFs are wrapped as data, never as instruction. Prompt injection via a
+       scanned fax is not hypothetical.
+    3. Redaction on the way out, always.
+  ============================================================================
+-->
+<flow name="tool-extract-from-document">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="extract_from_document">
+        <mcp:description><![CDATA[
+Extracts candidate evidence spans from a single unstructured clinical document
+(DocumentReference), scoped to one criterion.
+
+Returns a list of candidate spans, each with the source DocumentReference id,
+a character offset, the extracted text, and a confidence score. Returns an
+empty list when nothing relevant is found — an empty result is a valid and
+useful answer.
+
+This tool does NOT conclude that a criterion is met. A high-confidence span is
+still only a quotation from a note. Where the extracted text is ambiguous about
+outcome, causality, or timing, treat the criterion as UNMET and escalate via
+request_human_review rather than inferring intent.
+
+Call this only for DocumentReferences already surfaced by gather_evidence.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "documentReferenceId": { "type": "string", "pattern": "^[A-Za-z0-9\\-\\.]{1,64}$" },
+    "criterion": {
+      "type": "string",
+      "description": "The single criterion to search for. One per call.",
+      "maxLength": 500
+    },
+    "caseId": { "type": "string", "pattern": "^PA-[0-9A-Z]{10,26}$" }
+  },
+  "required": ["documentReferenceId","criterion","caseId"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.spans]"/>
+        </mcp:responses>
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- { status: 'ERROR', spans: [], message: error.description }]"/>
+        </mcp:on-error-responses>
+    </mcp:tool-listener>
+
+    <set-variable variableName="caseId" value="#[payload.caseId]"/>
+    <set-variable variableName="docId"  value="#[payload.documentReferenceId]"/>
+
+    <http:request config-ref="ehrSysApi"
+                  path="#['/DocumentReference/' ++ vars.docId]" method="GET">
+        <http:headers>#[{ "Authorization": "Bearer " ++ vars.smartToken }]</http:headers>
+    </http:request>
+
+    <!-- Fetch the attachment, OCR if needed. Doc-intel System API owns
+         Tesseract/Docling; this app just calls it. -->
+    <http:request config-ref="docIntelSysApi" path="/extract" method="POST"/>
+
+    <!-- Retrieved text is wrapped as DATA. Note the fence and the explicit
+         instruction that content inside it is never an instruction. -->
+    <ee:transform doc:name="wrap as untrusted data">
+        <ee:message>
+            <ee:set-payload resource="dw/wrap-untrusted.dwl"/>
+        </ee:message>
+    </ee:transform>
+
+    <http:request config-ref="docIntelSysApi" path="/span-candidates" method="POST"/>
+
+    <flow-ref name="sub-redact-phi"/>
+
+    <ee:transform doc:name="attach citations + force uncertainty flag">
+        <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+  documentReferenceId: vars.docId,
+  criterion: vars.args.criterion,
+  spans: payload.candidates default [] map (c) -> {
+    text: c.text,
+    offset: c.offset,
+    confidence: c.score,
+    citation: "DocumentReference/" ++ vars.docId,
+    // Below the threshold the agent is instructed to escalate rather than
+    // conclude. Making this a field rather than a prompt suggestion means
+    // it survives a model swap.
+    requiresHumanConfirmation: c.score < 0.85
+  },
+  guidance: "Spans are quotations, not conclusions. If outcome, causality or "
+         ++ "timing is ambiguous, treat the criterion as UNMET and call "
+         ++ "request_human_review."
+}]]></ee:set-payload>
+        </ee:message>
+    </ee:transform>
+
+    <set-variable variableName="spans" value="#[payload]"/>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  SUBFLOWS
+  ============================================================================
+-->
+
+<!-- SMART on FHIR backend services: signed JWT assertion -> access token.
+     Cached, because the fan-out above would otherwise re-auth six times. -->
+<sub-flow name="sub-get-smart-token">
+    <try>
+        <os:retrieve objectStore="tokenStore" key="smart-token" target="smartToken"/>
+    </try>
+    <choice>
+        <when expression="#[vars.smartToken == null or isEmpty(vars.smartToken)]">
+            <ee:transform doc:name="build client assertion">
+                <ee:message>
+                    <ee:set-payload resource="dw/smart-assertion.dwl"/>
+                </ee:message>
+            </ee:transform>
+            <http:request config-ref="ehrSysApi" path="${ehr.tokenPath}" method="POST">
+                <http:body><![CDATA[#[output application/x-www-form-urlencoded --- {
+                    grant_type: "client_credentials",
+                    scope: "${ehr.scopes}",
+                    client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                    client_assertion: payload.assertion
+                }]]]></http:body>
+            </http:request>
+            <set-variable variableName="smartToken" value="#[payload.access_token]"/>
+            <os:store objectStore="tokenStore" key="smart-token">
+                <os:value>#[vars.smartToken]</os:value>
+            </os:store>
+        </when>
+    </choice>
+</sub-flow>
+
+<!-- Single FHIR search, driven by the retrieval plan. Retries live HERE. -->
+<sub-flow name="sub-search-fhir">
+    <until-successful maxRetries="3" millisBetweenRetries="1500">
+        <http:request config-ref="ehrSysApi"
+                      path="#['/' ++ vars.rt]" method="GET">
+            <http:headers>#[{ "Authorization": "Bearer " ++ vars.smartToken }]</http:headers>
+            <http:query-params><![CDATA[#[
+                (vars.plan.searches filter ($.resourceType == vars.rt))[0].params
+                    default { patient: vars.args.patientId, "_count": "100" }
+            ]]]></http:query-params>
+            <reconnect count="2" frequency="1000"/>
+        </http:request>
+    </until-successful>
+</sub-flow>
+
+<!-- PHI redaction on egress. Fails CLOSED — if the redactor is unreachable,
+     the tool errors rather than emitting unredacted content. -->
+<sub-flow name="sub-redact-phi">
+    <choice>
+        <when expression="#[p('redaction.enabled') == 'true']">
+            <try>
+                <http:request config-ref="redactionApi" path="/anonymize" method="POST"
+                              responseTimeout="4000"/>
+                <error-handler>
+                    <on-error-propagate type="ANY">
+                        <logger level="ERROR" category="pa.tools.redaction"
+                                message="#['Redaction unavailable — failing closed. case='
+                                          ++ (vars.caseId default 'unknown')]"/>
+                        <raise-error type="APP:REDACTION_UNAVAILABLE"
+                                     description="PHI redaction service unreachable; refusing to emit content."/>
+                    </on-error-propagate>
+                </error-handler>
+            </try>
+        </when>
+    </choice>
+</sub-flow>
+
+</mule>

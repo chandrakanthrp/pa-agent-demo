@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:tls="http://www.mulesoft.org/schema/mule/tls"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+        http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http
+        http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp
+        http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/os
+        http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+        http://www.mulesoft.org/schema/mule/tls
+        http://www.mulesoft.org/schema/mule/tls/current/mule-tls.xsd">
+
+    <configuration-properties file="config/${env}.yaml"/>
+
+    <!-- ===================================================================
+         HTTP listener. Note the MCP server sits ON TOP of this, which means
+         this app can serve MCP and a conventional REST API on the same port.
+         Useful: the same capability stays consumable by non-agent clients.
+         =================================================================== -->
+    <http:listener-config name="HTTP_Listener_config">
+        <http:listener-connection host="0.0.0.0" port="${mcp.port}"/>
+    </http:listener-config>
+
+    <!-- ===================================================================
+         MCP SERVER
+
+         Transport: streamable HTTP. SSE is deprecated in current MCP and
+         CloudHub 2.0's ingress handles long-lived SSE connections poorly.
+
+         VERIFY the connection element name against the MCP Connector version
+         you resolve from Exchange — the connector has iterated fast and the
+         streamable-http element was named differently in 1.0/1.1. The SSE
+         form below is the one that has been stable longest; keep it as a
+         fallback if the build fails on schema validation.
+         =================================================================== -->
+    <mcp:server-config name="MCP_Server"
+                       serverName="pa-tools-evidence"
+                       serverVersion="1.0.0">
+        <mcp:streamable-http-server-connection
+                listenerConfig="HTTP_Listener_config"
+                messagesPath="/mcp"/>
+    </mcp:server-config>
+
+    <!--  Fallback for older connector versions:
+    <mcp:server-config name="MCP_Server"
+                       serverName="pa-tools-evidence"
+                       serverVersion="1.0.0">
+        <mcp:sse-server-connection
+                listenerConfig="HTTP_Listener_config"
+                sseEndpointPath="/sse"
+                messagesPath="/message"
+                requestTimeout="30"
+                requestTimeoutUnit="SECONDS"/>
+    </mcp:server-config>
+    -->
+
+    <!-- ===================================================================
+         UPSTREAM SYSTEM APIs
+
+         The MCP app calls System APIs over HTTP. It does NOT talk to FHIR
+         endpoints directly. That separation is the whole architectural
+         argument: the MCP layer is a thin, agent-shaped facade over APIs
+         that already exist, are already versioned, and are already governed.
+         =================================================================== -->
+    <http:request-config name="ehrSysApi" basePath="${ehr.basePath}">
+        <http:request-connection host="${ehr.host}" port="${ehr.port}"
+                                 protocol="${ehr.protocol}">
+            <tls:context>
+                <tls:trust-store insecure="${tls.insecure}"/>
+            </tls:context>
+        </http:request-connection>
+        <!-- SMART on FHIR backend services: JWT client assertion -> access token.
+             Token acquisition is in evidence-tools.xml so it can be cached. -->
+    </http:request-config>
+
+    <http:request-config name="payerSysApi" basePath="${payer.basePath}">
+        <http:request-connection host="${payer.host}" port="${payer.port}"
+                                 protocol="${payer.protocol}"/>
+    </http:request-config>
+
+    <http:request-config name="docIntelSysApi" basePath="${docintel.basePath}">
+        <http:request-connection host="${docintel.host}" port="${docintel.port}"
+                                 protocol="${docintel.protocol}"/>
+    </http:request-config>
+
+    <!-- Egress PHI redaction. In CloudHub this is the gateway PII policy;
+         locally it's Presidio. Same contract either way. -->
+    <http:request-config name="redactionApi">
+        <http:request-connection host="${presidio.host}" port="${presidio.port}"/>
+    </http:request-config>
+
+    <!-- ===================================================================
+         TOKEN CACHE
+         SMART backend-services tokens are short-lived and the fan-out below
+         issues six parallel calls. Without this you re-auth six times.
+         =================================================================== -->
+    <os:object-store name="tokenStore"
+                     persistent="false"
+                     maxEntries="16"
+                     entryTtl="240"
+                     entryTtlUnit="SECONDS"/>
+
+    <!-- Correlation IDs must survive the whole saga, so the case store is
+         persistent even in this read-only app — evidence retrieval is logged
+         against the case for audit reconstruction. -->
+    <os:object-store name="caseAuditStore"
+                     persistent="true"
+                     entryTtl="30"
+                     entryTtlUnit="DAYS"/>
+
+</mule>

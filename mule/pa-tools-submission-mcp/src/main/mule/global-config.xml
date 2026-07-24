@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:jms="http://www.mulesoft.org/schema/mule/jms"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+        http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http
+        http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp
+        http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/os
+        http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+        http://www.mulesoft.org/schema/mule/jms
+        http://www.mulesoft.org/schema/mule/jms/current/mule-jms.xsd">
+
+    <configuration-properties file="config/${env}.yaml"/>
+
+    <http:listener-config name="HTTP_Listener_config">
+        <http:listener-connection host="0.0.0.0" port="${mcp.port}"/>
+    </http:listener-config>
+
+    <mcp:server-config name="MCP_Server"
+                       serverName="pa-tools-submission"
+                       serverVersion="1.0.0">
+        <mcp:streamable-http-server-connection
+                listenerConfig="HTTP_Listener_config"
+                messagesPath="/mcp"/>
+    </mcp:server-config>
+
+    <!--
+      CASE STORE. Persistent, and the retention window must outlive the
+      regulated decision window with margin. Expedited decisions are 72 hours,
+      standard 7 calendar days; appeals extend well beyond that, so 90 days is
+      the floor, not a generous choice.
+
+      On CloudHub, swap this for Object Store v2. The keys and access pattern
+      are identical, which is why the app config switches on state.backend
+      rather than the flows caring.
+    -->
+    <os:object-store name="caseStore"
+                     persistent="true"
+                     entryTtl="90"
+                     entryTtlUnit="DAYS"
+                     maxEntries="100000"/>
+
+    <!--
+      DURABLE QUEUE. Locally this is Artemis; on CloudHub use Anypoint MQ.
+      This is the component that makes the whole architecture defensible:
+      the tool call returns in under two seconds, and the work survives a
+      runtime restart because it lives here, not in an agent's memory.
+    -->
+    <jms:config name="JMS_Config">
+        <jms:active-mq-connection username="${mq.user}" password="${mq.password}">
+            <jms:factory-configuration brokerUrl="${mq.brokerUrl}"/>
+        </jms:active-mq-connection>
+        <jms:consumer-config ackMode="MANUAL"/>
+        <jms:producer-config persistentDelivery="true"/>
+    </jms:config>
+
+    <!-- Da Vinci PAS endpoint (HL7-DaVinci/prior-auth RI) -->
+    <http:request-config name="pasApi" basePath="${pas.basePath}">
+        <http:request-connection host="${pas.host}" port="${pas.port}"
+                                 protocol="${pas.protocol}"/>
+    </http:request-config>
+
+    <!-- Official HL7 FHIR validator, running as a service. Profile validation
+         is deterministic and must never be delegated to a model. -->
+    <http:request-config name="fhirValidator" basePath="${validator.basePath}">
+        <http:request-connection host="${validator.host}" port="${validator.port}"/>
+    </http:request-config>
+
+    <!-- CQL evaluation of DTR criteria. This is what makes validate_packet
+         a rules engine rather than a second opinion. -->
+    <http:request-config name="cqlEngine" basePath="${cql.basePath}">
+        <http:request-connection host="${cql.host}" port="${cql.port}"/>
+    </http:request-config>
+
+    <!-- Terminology. The model proposes a code; this adjudicates it. -->
+    <http:request-config name="terminologyApi" basePath="${terminology.basePath}">
+        <http:request-connection host="${terminology.host}" port="${terminology.port}"/>
+    </http:request-config>
+
+    <!-- Legacy payers: X12 278/275 through Anypoint Partner Manager.
+         The agent never sees this branch. One tool signature regardless of
+         what the payer speaks. -->
+    <http:request-config name="partnerManagerApi" basePath="${apm.basePath}">
+        <http:request-connection host="${apm.host}" port="${apm.port}"
+                                 protocol="${apm.protocol}"/>
+    </http:request-config>
+
+</mule>

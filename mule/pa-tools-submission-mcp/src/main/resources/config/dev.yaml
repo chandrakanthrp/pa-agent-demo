@@ -1,0 +1,37 @@
+mcp:
+  port: "8083"
+
+pas:
+  protocol: "HTTP"
+  host: "localhost"
+  port: "9015"
+  basePath: "/fhir"
+
+validator:
+  host: "localhost"
+  port: "8087"
+  basePath: "/validator"
+
+cql:
+  host: "localhost"
+  port: "8088"
+  basePath: "/cql"
+
+terminology:
+  host: "localhost"
+  port: "8085"
+  basePath: "/fhir"
+
+apm:
+  protocol: "HTTP"
+  host: "localhost"
+  port: "8089"
+  basePath: "/partner"
+
+mq:
+  user: "artemis"
+  password: "artemis"
+  brokerUrl: "tcp://localhost:61616"
+
+state:
+  backend: "objectstore"

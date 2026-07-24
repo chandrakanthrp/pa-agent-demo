@@ -1,0 +1,513 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:jms="http://www.mulesoft.org/schema/mule/jms"
+      xmlns:json="http://www.mulesoft.org/schema/mule/json"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core
+        http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/ee/core
+        http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/http
+        http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp
+        http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/os
+        http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+        http://www.mulesoft.org/schema/mule/jms
+        http://www.mulesoft.org/schema/mule/jms/current/mule-jms.xsd
+        http://www.mulesoft.org/schema/mule/json
+        http://www.mulesoft.org/schema/mule/json/current/mule-json.xsd">
+
+<!--
+  ============================================================================
+  THIS APP HOLDS EVERY OPERATION WITH A SIDE EFFECT.
+
+  Separate client ID, separate policy set, separate deploy gate. Read tools and
+  write tools never share credentials. Split on blast radius, not domain.
+  ============================================================================
+-->
+
+<!--
+  ============================================================================
+  TOOL — validate_packet
+
+  Fully deterministic. This is where a hallucinated code dies. The model
+  proposes; CQL, JSON Schema and the terminology service adjudicate.
+
+  Deliberately exposed as a tool so the agent can self-correct BEFORE the
+  human gate — cheaper than a rejected submission and it keeps the human
+  reviewing judgement calls rather than syntax.
+  ============================================================================
+-->
+<flow name="tool-validate-packet">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="validate_packet">
+        <mcp:description><![CDATA[
+Validates an assembled prior-authorization packet against the payer's Da Vinci
+PAS profile, the DTR Questionnaire for the requested service, and the bound
+value sets. Deterministic — no model involvement.
+
+Returns { valid: boolean, errors: [], warnings: [], unmetCriteria: [] }.
+
+Every code in the packet is checked against the terminology service. Codes that
+do not resolve are ERRORS, not warnings. Every clinical assertion in the
+narrative must carry a resolvable FHIR resource id; uncited assertions are
+stripped and reported.
+
+Call this before submit_pa. submit_pa will reject an unvalidated packet.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "caseId":   { "type": "string", "pattern": "^PA-[0-9A-Z]{10,26}$" },
+    "packet": {
+      "type": "object",
+      "description": "Assembled packet. Bundle entry order is enforced by the PAS profile: Claim, then QuestionnaireResponse, then the resource requiring authorization, then supporting resources.",
+      "properties": {
+        "claim":                 { "type": "object" },
+        "questionnaireResponse": { "type": "object" },
+        "requestedResource":     { "type": "object" },
+        "supportingInfo":        { "type": "array", "items": { "type": "object" } },
+        "narrative": {
+          "type": "object",
+          "properties": {
+            "text": { "type": "string", "maxLength": 12000 },
+            "citations": {
+              "type": "array",
+              "description": "One entry per clinical assertion. Uncited assertions are stripped.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "assertion":  { "type": "string" },
+                  "resourceId": { "type": "string" },
+                  "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+                },
+                "required": ["assertion","resourceId"]
+              }
+            }
+          },
+          "required": ["text","citations"]
+        }
+      },
+      "required": ["claim","questionnaireResponse","requestedResource","supportingInfo"]
+    }
+  },
+  "required": ["caseId","packet"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.validation]"/>
+        </mcp:responses>
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- { valid: false, errors: [error.description] }]"/>
+        </mcp:on-error-responses>
+    </mcp:tool-listener>
+
+    <set-variable variableName="caseId" value="#[payload.caseId]"/>
+    <set-variable variableName="packet" value="#[payload.packet]"/>
+
+    <!-- 1. Structural: PAS profile bundle shape and entry ordering -->
+    <ee:transform doc:name="assemble PAS bundle">
+        <ee:message><ee:set-payload resource="dw/pas-bundle.dwl"/></ee:message>
+    </ee:transform>
+    <set-variable variableName="bundle" value="#[payload]"/>
+
+    <try>
+        <http:request config-ref="fhirValidator" path="/validate" method="POST"/>
+        <error-handler>
+            <on-error-continue type="ANY">
+                <set-payload value="#[{ issue: [{ severity: 'error', diagnostics: 'validator unreachable' }] }]"/>
+            </on-error-continue>
+        </error-handler>
+    </try>
+    <set-variable variableName="structural" value="#[payload]"/>
+
+    <!-- 2. Terminology: every code adjudicated. No model ever emits a code —
+           it proposes, this rejects. Rejections come back as constraints. -->
+    <flow-ref name="sub-validate-codes"/>
+
+    <!-- 3. Rules: CQL evaluation of the DTR Questionnaire criteria -->
+    <http:request config-ref="cqlEngine" path="/evaluate" method="POST">
+        <http:body><![CDATA[#[output application/json --- {
+            questionnaireResponse: vars.packet.questionnaireResponse,
+            supportingInfo: vars.packet.supportingInfo
+        }]]]></http:body>
+    </http:request>
+    <set-variable variableName="cql" value="#[payload]"/>
+
+    <!-- 4. Grounding: strip uncited assertions, report them -->
+    <ee:transform doc:name="grounding check">
+        <ee:message><ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var known = (vars.packet.supportingInfo default []) map ((r) -> r.resourceType ++ "/" ++ r.id)
+var cites = vars.packet.narrative.citations default []
+var orphaned = cites filter (c) -> not (known contains c.resourceId)
+var lowConf  = cites filter (c) -> (c.confidence default 1.0) < 0.85
+---
+{
+  uncitedOrUnresolvable: orphaned map $.assertion,
+  lowConfidenceAssertions: lowConf map { assertion: $.assertion, confidence: $.confidence },
+  groundingScore: if (sizeOf(cites) == 0) 0
+                  else (sizeOf(cites) - sizeOf(orphaned)) / sizeOf(cites)
+}]]></ee:set-payload></ee:message>
+    </ee:transform>
+    <set-variable variableName="grounding" value="#[payload]"/>
+
+    <ee:transform doc:name="consolidate">
+        <ee:message><ee:set-payload resource="dw/validation-result.dwl"/></ee:message>
+    </ee:transform>
+    <set-variable variableName="validation" value="#[payload]"/>
+
+    <!-- Persist. submit_pa will not accept a packet that did not pass here. -->
+    <os:store objectStore="caseStore" key="#['VALID-' ++ vars.caseId]">
+        <os:value>#[output application/json --- {
+            valid: vars.validation.valid,
+            packetHash: (write(vars.packet, 'application/json') as Binary) as String {base: 64},
+            at: now()
+        }]</os:value>
+    </os:store>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  TOOL — submit_pa
+
+  THE CRITICAL DESIGN POINT.
+
+  MCP is request/response. Prior auth takes days. This tool MUST NOT block on
+  the payer. It performs an idempotency check, publishes to the queue, and
+  returns a correlation id in under two seconds. The saga continues without it.
+
+  Getting this wrong is the most common failure in agentic integration work:
+  the tool call times out at 30 seconds while the payer takes four days, and
+  the whole architecture's argument collapses.
+  ============================================================================
+-->
+<flow name="tool-submit-pa">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="submit_pa">
+        <mcp:description><![CDATA[
+Submits a validated prior-authorization packet to the payer.
+
+ASYNCHRONOUS. Returns immediately with a correlationId and status ACCEPTED.
+It does NOT return the payer's decision — payers take hours to days. Poll with
+poll_pa_status using the returned correlationId.
+
+Preconditions, enforced server-side and not negotiable:
+  - the packet must have passed validate_packet
+  - the case must carry a recorded human approval (see request_human_review)
+
+Idempotent on caseId. Re-submitting an already-submitted case returns the
+original correlationId and does not create a second authorization.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "caseId":      { "type": "string", "pattern": "^PA-[0-9A-Z]{10,26}$" },
+    "approvalRef": {
+      "type": "string",
+      "description": "Human approval reference from request_human_review. Required.",
+      "pattern": "^APPR-[0-9A-Z]{8,20}$"
+    },
+    "urgency": { "type": "string", "enum": ["standard","expedited"], "default": "standard" }
+  },
+  "required": ["caseId","approvalRef"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.ack]"/>
+        </mcp:responses>
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- {
+                        status: 'REJECTED',
+                        reason: error.description,
+                        remediation: 'Call validate_packet and request_human_review before retrying.'
+                      }]"/>
+        </mcp:on-error-responses>
+    </mcp:tool-listener>
+
+    <set-variable variableName="caseId" value="#[payload.caseId]"/>
+
+    <!-- === Gate 1: idempotency. Never double-submit. A duplicate 278 creates
+             a duplicate auth number and downstream claim chaos. ============-->
+    <try>
+        <os:retrieve objectStore="caseStore" key="#['SUBMITTED-' ++ vars.caseId]"
+                     target="existing"/>
+    </try>
+    <choice>
+        <when expression="#[vars.existing != null]">
+            <set-variable variableName="ack" value="#[output application/json --- {
+                status: 'ACCEPTED',
+                correlationId: vars.existing.correlationId,
+                duplicate: true,
+                note: 'Case already submitted. Returning original correlationId.'
+            }]"/>
+            <logger level="WARN" category="pa.tools.submit"
+                    message="#['Duplicate submit suppressed for case=' ++ vars.caseId]"/>
+        </when>
+        <otherwise>
+
+            <!-- === Gate 2: validation must have passed ===================-->
+            <os:retrieve objectStore="caseStore" key="#['VALID-' ++ vars.caseId]"
+                         target="validation"/>
+            <choice>
+                <when expression="#[vars.validation == null or vars.validation.valid != true]">
+                    <raise-error type="APP:NOT_VALIDATED"
+                                 description="Packet has not passed validate_packet for this caseId."/>
+                </when>
+            </choice>
+
+            <!-- === Gate 3: human approval. A HARD SCRIPT EDGE, not a config
+                     flag and not a model decision. =========================-->
+            <os:retrieve objectStore="caseStore"
+                         key="#['APPROVAL-' ++ vars.caseId]" target="approval"/>
+            <choice>
+                <when expression="#[vars.approval == null
+                                    or vars.approval.approvalRef != vars.args.approvalRef
+                                    or vars.approval.outcome != 'APPROVED']">
+                    <raise-error type="APP:NO_HUMAN_APPROVAL"
+                                 description="No matching human approval recorded for this caseId."/>
+                </when>
+            </choice>
+
+            <!-- === Enqueue and return. Under two seconds. ================-->
+            <set-variable variableName="correlationId"
+                          value="#['PASX-' ++ uuid() as String]"/>
+
+            <jms:publish config-ref="JMS_Config" destination="pa.submit">
+                <jms:message>
+                    <jms:body><![CDATA[#[output application/json --- {
+                        caseId: vars.caseId,
+                        correlationId: vars.correlationId,
+                        urgency: vars.args.urgency default 'standard',
+                        enqueuedAt: now()
+                    }]]]></jms:body>
+                    <jms:properties>#[{ "caseId": vars.caseId }]</jms:properties>
+                </jms:message>
+            </jms:publish>
+
+            <os:store objectStore="caseStore" key="#['SUBMITTED-' ++ vars.caseId]">
+                <os:value>#[output application/json --- {
+                    correlationId: vars.correlationId,
+                    status: 'QUEUED',
+                    at: now()
+                }]</os:value>
+            </os:store>
+
+            <set-variable variableName="ack" value="#[output application/json --- {
+                status: 'ACCEPTED',
+                correlationId: vars.correlationId,
+                duplicate: false,
+                expectedDecisionWindow: if ((vars.args.urgency default 'standard') == 'expedited')
+                                            '72 hours' else '7 calendar days',
+                next: 'Call poll_pa_status with this correlationId.'
+            }]"/>
+
+        </otherwise>
+    </choice>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  TOOL — poll_pa_status
+
+  Reads case state. Never calls the payer synchronously.
+  ============================================================================
+-->
+<flow name="tool-poll-pa-status">
+
+    <mcp:tool-listener config-ref="MCP_Server" name="poll_pa_status">
+        <mcp:description><![CDATA[
+Returns the current state of a submitted prior-authorization case.
+
+States: QUEUED, SUBMITTED, PENDED, RFI, APPROVED, DENIED, CANCELLED.
+
+PENDED and RFI are normal and may persist for days. RFI carries the specific
+information the payer wants — treat it as a new set of criteria and re-enter
+the evidence-gathering loop rather than resubmitting the same packet.
+
+DENIED carries a specific reason code; payers are required to give one. Feed it
+back as criteria for an appeal.
+
+Polling more than once every 15 minutes provides no new information.
+        ]]></mcp:description>
+
+        <mcp:parameters-schema><![CDATA[{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "correlationId": { "type": "string", "pattern": "^PASX-[0-9a-f\\-]{36}$" }
+  },
+  "required": ["correlationId"],
+  "additionalProperties": false
+}]]></mcp:parameters-schema>
+
+        <mcp:responses>
+            <mcp:text-tool-response-content text="#[output application/json --- vars.state]"/>
+        </mcp:responses>
+        <mcp:on-error-responses>
+            <mcp:text-tool-response-content
+                text="#[output application/json --- { status: 'UNKNOWN', message: error.description }]"/>
+        </mcp:on-error-responses>
+    </mcp:tool-listener>
+
+    <os:retrieve objectStore="caseStore"
+                 key="#['STATE-' ++ payload.correlationId]" target="state"/>
+
+</flow>
+
+
+<!--
+  ============================================================================
+  THE SAGA — no MCP here. This is the durable spine that continues after the
+  tool call has already returned.
+  ============================================================================
+-->
+
+<!-- Consumer: does the actual PAS submission. Retries here, not in the agent. -->
+<flow name="saga-submit-consumer">
+    <jms:listener config-ref="JMS_Config" destination="pa.submit"
+                  ackMode="MANUAL" numberOfConsumers="4"/>
+
+    <set-variable variableName="caseId"        value="#[payload.caseId]"/>
+    <set-variable variableName="correlationId" value="#[payload.correlationId]"/>
+
+    <os:retrieve objectStore="caseStore" key="#['PACKET-' ++ vars.caseId]" target="packet"/>
+
+    <ee:transform doc:name="assemble PAS bundle">
+        <ee:message><ee:set-payload resource="dw/pas-bundle.dwl"/></ee:message>
+    </ee:transform>
+
+    <choice>
+        <!-- FHIR-native payer: Da Vinci PAS -->
+        <when expression="#[vars.packet.payer.supportsPAS == true]">
+            <until-successful maxRetries="4" millisBetweenRetries="30000">
+                <http:request config-ref="pasApi" path="/Claim/$submit" method="POST">
+                    <http:headers>#[{
+                        "Content-Type": "application/fhir+json",
+                        "X-Correlation-Id": vars.correlationId
+                    }]</http:headers>
+                </http:request>
+            </until-successful>
+        </when>
+        <!-- Legacy payer: X12 278 + 275 attachments via Partner Manager.
+             The agent never sees this branch — one tool signature regardless
+             of what the payer speaks. That abstraction is the whole point. -->
+        <otherwise>
+            <ee:transform doc:name="FHIR -> X12 278">
+                <ee:message><ee:set-payload resource="dw/pas-to-278.dwl"/></ee:message>
+            </ee:transform>
+            <flow-ref name="sub-partner-manager-send"/>
+        </otherwise>
+    </choice>
+
+    <!-- Register for callbacks rather than polling the payer -->
+    <flow-ref name="sub-create-subscription"/>
+
+    <os:store objectStore="caseStore" key="#['STATE-' ++ vars.correlationId]">
+        <os:value>#[output application/json --- {
+            caseId: vars.caseId,
+            status: 'SUBMITTED',
+            claimId: payload.id default null,
+            submittedAt: now()
+        }]</os:value>
+    </os:store>
+
+    <jms:ack ackId="#[attributes.ackId]"/>
+
+    <error-handler>
+        <on-error-propagate type="ANY">
+            <!-- No ack -> redelivery -> DLQ after configured attempts.
+                 Durability is the runtime's job, not the model's. -->
+            <logger level="ERROR" category="pa.saga"
+                    message="#['Submit failed case=' ++ vars.caseId ++ ' — will redeliver']"/>
+        </on-error-propagate>
+    </error-handler>
+</flow>
+
+
+<!-- Callback listener. This is what makes the demo honest: the payer comes
+     back to US, hours or days later, long after the tool call returned. -->
+<flow name="saga-pas-callback">
+    <http:listener config-ref="HTTP_Listener_config" path="/callback/pas"
+                   allowedMethods="POST"/>
+
+    <json:validate-schema schema="schemas/pas-notification.json"/>
+
+    <set-variable variableName="correlationId"
+                  value="#[payload.correlationId default attributes.queryParams.identifier]"/>
+
+    <http:request config-ref="pasApi"
+                  path="#['/ClaimResponse/' ++ payload.claimResponseId]" method="GET"/>
+
+    <ee:transform doc:name="ClaimResponse -> case state">
+        <ee:message><ee:set-payload resource="dw/claimresponse-to-state.dwl"/></ee:message>
+    </ee:transform>
+
+    <os:store objectStore="caseStore" key="#['STATE-' ++ vars.correlationId]">
+        <os:value>#[payload]</os:value>
+    </os:store>
+
+    <!-- RFI re-enters the loop as new criteria rather than a resubmission -->
+    <choice>
+        <when expression="#[payload.status == 'RFI']">
+            <jms:publish config-ref="JMS_Config" destination="pa.rfi"/>
+        </when>
+    </choice>
+
+    <set-payload value="#[{ received: true }]"/>
+</flow>
+
+
+<!-- Safety net. Callbacks get lost; regulated decision windows do not move.
+     Expedited requests are 72 hours, standard 7 calendar days. -->
+<flow name="saga-reconcile-poller">
+    <scheduler>
+        <scheduling-strategy>
+            <fixed-frequency frequency="900000"/>
+        </scheduling-strategy>
+    </scheduler>
+
+    <os:retrieve-all-keys objectStore="caseStore"/>
+    <ee:transform doc:name="open cases only">
+        <ee:message><ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+payload filter ((k) -> k startsWith "STATE-")]]></ee:set-payload></ee:message>
+    </ee:transform>
+
+    <parallel-foreach collection="#[payload]" maxConcurrency="8">
+        <os:retrieve objectStore="caseStore" key="#[payload]" target="st"/>
+        <choice>
+            <when expression="#[['SUBMITTED','PENDED','RFI'] contains vars.st.status]">
+                <http:request config-ref="pasApi" path="/Claim/$inquire" method="POST"/>
+                <ee:transform doc:name="reconcile">
+                    <ee:message><ee:set-payload resource="dw/claimresponse-to-state.dwl"/></ee:message>
+                </ee:transform>
+                <os:store objectStore="caseStore" key="#[vars.st.correlationId]">
+                    <os:value>#[payload]</os:value>
+                </os:store>
+            </when>
+        </choice>
+    </parallel-foreach>
+</flow>
+
+</mule>

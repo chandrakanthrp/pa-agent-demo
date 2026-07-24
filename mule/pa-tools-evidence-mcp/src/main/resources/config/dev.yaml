@@ -1,0 +1,44 @@
+# Local demo profile. Points at the docker-compose stack.
+
+mcp:
+  port: "8082"
+
+ehr:
+  protocol: "HTTP"
+  host: "localhost"
+  port: "8080"
+  basePath: "/test-ehr/r4"
+  tokenPath: "/auth/token"
+  scopes: "system/*.read"
+  clientId: "pa-agent-evidence-reader"
+  # Backend-services JWT signing key. Never in this file outside a demo —
+  # use secure properties or a vault.
+  keyAlias: "pa-agent-signing"
+
+payer:
+  protocol: "HTTP"
+  host: "localhost"
+  port: "9015"
+  basePath: "/fhir"
+
+docintel:
+  protocol: "HTTP"
+  host: "localhost"
+  port: "8086"
+  basePath: "/docintel"
+
+presidio:
+  host: "localhost"
+  port: "5001"
+
+redaction:
+  # Fails CLOSED. If the redactor is unreachable the tool errors rather than
+  # emitting unredacted content. Keep it true even locally — you want the
+  # failure mode rehearsed before it matters.
+  enabled: "true"
+
+tls:
+  insecure: "true"   # demo only
+
+state:
+  backend: "objectstore"   # 'objectstore' locally, OSv2 on CloudHub
